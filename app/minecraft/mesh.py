@@ -86,6 +86,33 @@ def _tile_bounds(slots: dict[str, tuple[int, int]], cols: int, rows: int) -> dic
     return out
 
 
+def _full_sides(palette: list[str], opaque_cube: np.ndarray, transparent: np.ndarray) -> np.ndarray:
+    """Welche Seiten eines Blocks ganz und deckend geschlossen sind (Zustand × Richtung) – wie im Spiel:
+    eine Fläche entfällt, wenn sie an eine solche Seite stößt. Vollblöcke: alle Seiten; Treppen z. B. unten
+    und hinten (aus zwei Teilflächen zusammengesetzt), untere Stufen unten. Raster 1/16 Block."""
+    out = np.zeros((len(palette) + 1, 6), dtype=bool)
+    out[:-1][opaque_cube[:-1]] = True
+    for s, state in enumerate(palette):
+        if opaque_cube[s] or transparent[s]:
+            continue
+        cover = np.zeros((6, 16, 16), dtype=bool)
+        for quad, _uvs, cull_dir, _tex in textures.block_model_quads(state):
+            if cull_dir is None:
+                continue
+            d = DIRECTIONS.index(tuple(cull_dir))
+            a = d // 2
+            v = np.asarray(quad, dtype=np.float32)
+            boundary = 1.0 if DIRECTIONS[d][a] > 0 else 0.0
+            if not np.allclose(v[:, a], boundary, atol=1e-4):
+                continue
+            o0, o1 = [i for i in range(3) if i != a]
+            lo = np.clip(np.rint(v[:, [o0, o1]].min(axis=0) * 16).astype(int), 0, 16)
+            hi = np.clip(np.rint(v[:, [o0, o1]].max(axis=0) * 16).astype(int), 0, 16)
+            cover[d, lo[0]:hi[0], lo[1]:hi[1]] = True
+        out[s] = cover.reshape(6, -1).all(axis=1)
+    return out
+
+
 def build_mesh(structure: Structure) -> Mesh:
     palette = structure.palette
     count = len(palette)
@@ -101,6 +128,7 @@ def build_mesh(structure: Structure) -> Mesh:
     is_cube = np.array([textures.is_full_cube_block(s) for s in palette] + [False], dtype=bool)
     transparent = np.array([textures.is_transparent_block(s) for s in palette] + [False], dtype=bool)
     opaque_cube = is_cube & ~transparent
+    full_side = _full_sides(palette, opaque_cube, transparent)
 
     # UV je (Zustand, Richtung, Ecke), OpenGL-Konvention (v = 0 unten)
     cube_uv = np.zeros((count, 6, 4, 2), dtype=np.float32)
@@ -124,7 +152,7 @@ def build_mesh(structure: Structure) -> Mesh:
     for d in range(6):
         nb = neighbours[d][cube_rows]
         own = states[cube_rows]
-        hidden = (nb >= 0) & (opaque_cube[nb] | ((nb == own) & transparent[own]))
+        hidden = (nb >= 0) & (full_side[nb, d ^ 1] | ((nb == own) & transparent[own]))
         sel = cube_rows[~hidden]
         if sel.shape[0] == 0:
             continue
@@ -141,8 +169,9 @@ def build_mesh(structure: Structure) -> Mesh:
         for quad, local_uvs, cull_dir, tex in textures.block_model_quads(palette[s]):
             sel = rows_s
             if cull_dir is not None:
-                nb = neighbours[dir_index[tuple(cull_dir)]][rows_s]
-                sel = rows_s[~((nb >= 0) & opaque_cube[nb])]
+                d = dir_index[tuple(cull_dir)]
+                nb = neighbours[d][rows_s]
+                sel = rows_s[~((nb >= 0) & full_side[nb, d ^ 1])]
             if sel.shape[0] == 0:
                 continue
             u0, u1, v0, v1 = tile(tex)
@@ -176,6 +205,10 @@ def _pad4(data: bytes, fill: bytes = b"\x00") -> bytes:
 
 
 def to_glb(mesh: Mesh, name: str = "Bauwerk") -> bytes:
+    """GLB in bis zu drei Teilen (siehe greedy): zusammengefasste deckende Würfelseiten (einseitig, Textur
+    wiederholt sich über `_TILE`), übrige deckende Flächen, durchsichtige Flächen (Alpha-Test)."""
+    from app.minecraft import greedy
+
     width, height, length = mesh.size
     quantized = max(width, height, length) <= MAX_QUANT_EXTENT
     chunks: list[bytes] = []
@@ -196,51 +229,63 @@ def to_glb(mesh: Mesh, name: str = "Bauwerk") -> bytes:
         offset += len(padded)
         return len(views) - 1
 
-    pos = mesh.positions
-    pmin, pmax = pos.min(axis=0), pos.max(axis=0)
-    if quantized:
-        q = np.rint(pos * QUANT).astype(np.uint16)
-        q4 = np.zeros((q.shape[0], 4), dtype=np.uint16)  # auf 8 Byte je Eintrag auffüllen (Stride muss durch 4 teilbar sein)
-        q4[:, :3] = q
-        accessors.append({
-            "bufferView": add_view(q4.tobytes(), 34962, 8), "componentType": 5123, "count": int(q.shape[0]),
-            "type": "VEC3", "min": [int(v) for v in q.min(axis=0)], "max": [int(v) for v in q.max(axis=0)],
-        })
-    else:
-        accessors.append({
-            "bufferView": add_view(pos.astype(np.float32).tobytes(), 34962), "componentType": 5126,
-            "count": int(pos.shape[0]), "type": "VEC3",
-            "min": [float(v) for v in pmin], "max": [float(v) for v in pmax],
-        })
-    gl_uv = np.clip(mesh.uvs, 0, 1)
-    gltf_uv = np.stack([gl_uv[:, 0], 1 - gl_uv[:, 1]], axis=1)  # glTF: v = 0 ist die obere Bildkante
-    uv = np.rint(gltf_uv * 65535).astype(np.uint16)
-    accessors.append({"bufferView": add_view(uv.tobytes(), 34962), "componentType": 5123, "normalized": True,
-                      "count": int(uv.shape[0]), "type": "VEC2"})
-    accessors.append({"bufferView": add_view(mesh.indices.astype(np.uint32).tobytes(), 34963), "componentType": 5125,
-                      "count": int(mesh.indices.shape[0]), "type": "SCALAR"})
+    def add(data: bytes, component: int, count: int, kind: str, *, target: int | None = 34962,
+            stride: int | None = None, normalized: bool = False, **extra) -> int:
+        accessor = {"bufferView": add_view(data, target, stride), "componentType": component, "count": count,
+                    "type": kind, **extra}
+        if normalized:
+            accessor["normalized"] = True
+        accessors.append(accessor)
+        return len(accessors) - 1
+
     png = io.BytesIO()
     mesh.atlas.save(png, format="PNG", optimize=True)
     image_view = add_view(png.getvalue())
 
+    primitives, materials = [], []
+    for part in greedy.optimize(mesh):
+        pos = part.positions
+        if quantized:
+            q = np.rint(pos * QUANT).astype(np.uint16)
+            q4 = np.zeros((q.shape[0], 4), dtype=np.uint16)  # 8 Byte je Eintrag (Stride muss durch 4 teilbar sein)
+            q4[:, :3] = q
+            position = add(q4.tobytes(), 5123, int(q.shape[0]), "VEC3", stride=8,
+                           min=[int(v) for v in q.min(axis=0)], max=[int(v) for v in q.max(axis=0)])
+        else:
+            position = add(pos.astype(np.float32).tobytes(), 5126, int(pos.shape[0]), "VEC3",
+                           min=[float(v) for v in pos.min(axis=0)], max=[float(v) for v in pos.max(axis=0)])
+        attributes = {"POSITION": position}
+        if part.tiles is None:
+            uv = np.rint(np.clip(part.uvs, 0, 1) * 65535).astype(np.uint16)
+            attributes["TEXCOORD_0"] = add(uv.tobytes(), 5123, int(uv.shape[0]), "VEC2", normalized=True)
+        else:
+            attributes["TEXCOORD_0"] = add(part.uvs.astype(np.float32).tobytes(), 5126, int(part.uvs.shape[0]), "VEC2")
+            tiles = np.rint(np.clip(part.tiles, 0, 1) * 65535).astype(np.uint16)
+            attributes["_TILE"] = add(tiles.tobytes(), 5123, int(tiles.shape[0]), "VEC4", normalized=True)
+        n = part.quad_count
+        indices = ((np.arange(n, dtype=np.uint32) * 4)[:, None] + np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)).reshape(-1)
+        index = add(indices.tobytes(), 5125, int(indices.shape[0]), "SCALAR", target=34963)
+        material = {
+            "name": part.name,
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.92},
+            "doubleSided": part.double_sided,
+        }
+        if part.cutout:
+            material.update({"alphaMode": "MASK", "alphaCutoff": 0.5})
+        materials.append(material)
+        primitives.append({"attributes": attributes, "indices": index, "material": len(materials) - 1})
+
     # Modell mittig auf den Boden stellen (x/z mittig, y ab 0), Einheit = 1 Block
     scale = 1 / QUANT if quantized else 1.0
     translation = [-(width / 2), 0.0, -(length / 2)]
-    material = {
-        "name": "blocks",
-        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.92},
-        "doubleSided": True,
-    }
-    if mesh.alpha_mask:
-        material.update({"alphaMode": "MASK", "alphaCutoff": 0.5})
     gltf = {
         "asset": {"version": "2.0", "generator": "Clan IMG Prismarine"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": name[:120] or "Bauwerk", "mesh": 0, "translation": translation,
                    "scale": [scale, scale, scale]}],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
-        "materials": [material],
+        "meshes": [{"primitives": primitives}],
+        "materials": materials,
         # NEAREST: Pixel-Look wie im Spiel, kein Verschwimmen zwischen Atlas-Kacheln
         "samplers": [{"magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071}],
         "textures": [{"sampler": 0, "source": 0}],
@@ -248,7 +293,9 @@ def to_glb(mesh: Mesh, name: str = "Bauwerk") -> bytes:
         "bufferViews": views,
         "accessors": accessors,
         "buffers": [{"byteLength": offset}],
-        "extras": {"size": [width, height, length], "blocks_per_unit": 1},
+        # tiled: Teile mit `_TILE` brauchen den Viewer-Shader (Kachel + fract(UV)); ohne ihn wäre die Textur gestreckt
+        "extras": {"size": [width, height, length], "blocks_per_unit": 1, "tiled": True,
+                   "quads": sum(p["indices"] is not None and accessors[p["indices"]]["count"] // 6 for p in primitives)},
     }
     if quantized:
         gltf["extensionsUsed"] = ["KHR_mesh_quantization"]
