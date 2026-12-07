@@ -154,7 +154,7 @@ def test_process_endpoint():
     assert set(zf.namelist()) == {"info.json", "thumbnail.webp", "model.glb", "converted.litematic"}
     details = json.loads(zf.read("info.json"))
     assert details["size"] == {"x": 4, "y": 2, "z": 3} and details["blocks"] == len(HOUSE)
-    assert details["materials"][0] == {"id": "minecraft:stone_bricks", "name": "Steinziegel", "count": 12}
+    assert details["materials"][0] == {"id": "minecraft:stone_bricks", "name": "Steinziegel", "count": 12, "stack": 64}
     assert zf.read("thumbnail.webp")[8:12] == b"WEBP"
     from PIL import Image
 
@@ -165,3 +165,21 @@ def test_process_endpoint():
     assert bad.status_code == 415 and bad.json()["code"] == "unsupported"
     broken = client.post("/api/v1/process", files={"file": ("x.schem", b"\x1f\x8bkaputt", "x")}, headers=auth)
     assert broken.status_code == 422 and broken.json()["code"] == "invalid"
+
+
+def test_materials_count_items_not_blocks():
+    from app.minecraft.info import items_for_state, stack_size
+    assert items_for_state("minecraft:oak_door[facing=east,half=upper]") == []
+    assert items_for_state("minecraft:oak_door[facing=east,half=lower]") == [("minecraft:oak_door", 1)]
+    assert items_for_state("minecraft:red_bed[facing=east,part=head]") == []
+    assert items_for_state("minecraft:stone_slab[type=double]") == [("minecraft:stone_slab", 2)]
+    assert items_for_state("minecraft:wall_torch[facing=east]") == [("minecraft:torch", 1)]
+    assert items_for_state("minecraft:soul_wall_torch[facing=east]") == [("minecraft:soul_torch", 1)]
+    assert items_for_state("minecraft:spruce_wall_hanging_sign[facing=east]") == [("minecraft:spruce_hanging_sign", 1)]
+    assert items_for_state("minecraft:tube_coral_wall_fan[facing=east]") == [("minecraft:tube_coral_fan", 1)]
+    assert items_for_state("minecraft:potted_poppy") == [("minecraft:flower_pot", 1), ("minecraft:poppy", 1)]
+    assert items_for_state("minecraft:candle[candles=3,lit=false]") == [("minecraft:candle", 3)]
+    assert items_for_state("minecraft:water[level=0]") == []
+    assert items_for_state("minecraft:cobblestone_wall[up=true]") == [("minecraft:cobblestone_wall", 1)]
+    assert items_for_state("minecraft:oak_stairs[half=top]") == [("minecraft:oak_stairs", 1)]
+    assert [stack_size(f"minecraft:{i}") for i in ("stone", "oak_sign", "white_bed", "egg", "turtle_egg", "white_banner")] == [64, 16, 1, 16, 64, 16]
