@@ -21,7 +21,9 @@ import numpy as np
 MAX_NBT_BYTES = int(os.getenv("MAX_NBT_BYTES", str(256 * 1024 * 1024)))
 # Entpacken läuft abschnittsweise (Speicher ∝ Blöcke, nicht Volumen): 512 Mio. Zellen ≈ Plot 1024×512×1024 halb
 MAX_VOLUME = int(os.getenv("MAX_VOLUME", str(512_000_000)))
-MAX_BLOCKS = int(os.getenv("MAX_BLOCKS", str(2_000_000)))
+# Ganze Plots mit Untergrund: clan-plot (247×190×204) hat 5,1 Mio. Blöcke → 24 s, ~1,2 GB Spitze inkl. Ansichten.
+# Der Untergrund kostet kaum Flächen (nur außen sichtbar); Speicher/Zeit wachsen mit den Blöcken.
+MAX_BLOCKS = int(os.getenv("MAX_BLOCKS", str(8_000_000)))
 AIR = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 CHUNK = 4_000_000  # Zellen je Durchgang beim Entpacken (begrenzt den Speicher)
 
