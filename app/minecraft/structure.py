@@ -1,0 +1,254 @@
+"""Bauwerk-Dateien einlesen: .litematic (Litematica) und .schem/.schematic (Sponge v1–v3).
+
+Alles landet in einer gemeinsamen `Structure`: Positionen und Palettenindex aller festen Blöcke
+(ohne Luft), auf (0, 0, 0) verschoben. Vektorisiert mit numpy – auch große Bauten in Sekunden.
+
+Schutz vor präparierten Dateien (kleine Datei, riesiger Inhalt):
+- entpackte NBT-Daten höchstens MAX_NBT_BYTES
+- Volumen (Breite × Höhe × Länge) höchstens MAX_VOLUME je Datei → `TooLarge`
+- feste Blöcke höchstens MAX_BLOCKS → `TooLarge`
+"""
+from __future__ import annotations
+
+import gzip
+import io
+import math
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+
+MAX_NBT_BYTES = int(os.getenv("MAX_NBT_BYTES", str(256 * 1024 * 1024)))
+MAX_VOLUME = int(os.getenv("MAX_VOLUME", str(64_000_000)))
+MAX_BLOCKS = int(os.getenv("MAX_BLOCKS", str(2_000_000)))
+AIR = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
+CHUNK = 4_000_000  # Zellen je Durchgang beim Entpacken (begrenzt den Speicher)
+
+
+class StructureError(ValueError):
+    """Datei kaputt oder unbekanntes Format – Meldung ist für Menschen gedacht."""
+
+
+class UnsupportedFormat(StructureError):
+    pass
+
+
+class TooLarge(StructureError):
+    pass
+
+
+@dataclass
+class Structure:
+    palette: list[str]                 # Blockzustände, z. B. "minecraft:oak_stairs[facing=east,half=bottom]"
+    positions: np.ndarray              # (N, 3) int32 x, y, z ab 0
+    states: np.ndarray                 # (N,) int32 Index in `palette`
+    size: tuple[int, int, int]         # Breite (x), Höhe (y), Länge (z) der Hülle aller festen Blöcke
+    data_version: int
+    name: str = ""
+    author: str = ""
+    source_format: str = ""            # litematic | sponge1 | sponge2 | sponge3
+    meta: dict = field(default_factory=dict)
+
+    @property
+    def block_count(self) -> int:
+        return int(self.states.shape[0])
+
+
+# ── NBT ────────────────────────────────────────────────────────────────────
+
+def _read_nbt(data: bytes):
+    from nbtlib import File as NbtFile
+
+    if data[:2] == b"\x1f\x8b":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+                raw = gz.read(MAX_NBT_BYTES + 1)
+        except (OSError, EOFError) as exc:
+            raise StructureError("Die Datei ist beschädigt (gzip).") from exc
+        if len(raw) > MAX_NBT_BYTES:
+            raise TooLarge("Die Datei ist entpackt zu groß.")
+    else:
+        raw = data
+    try:
+        return NbtFile.parse(io.BytesIO(raw))
+    except Exception as exc:
+        raise StructureError("Die Datei ist keine gültige NBT-Datei.") from exc
+
+
+def _state_string(name: str, props) -> str:
+    name = str(name)
+    if ":" not in name:
+        name = f"minecraft:{name}"
+    if not props:
+        return name
+    joined = ",".join(f"{k}={v}" for k, v in sorted((str(k), str(v)) for k, v in props.items()))
+    return f"{name}[{joined}]"
+
+
+def _check_volume(width: int, height: int, length: int) -> int:
+    volume = width * height * length
+    if volume <= 0:
+        raise StructureError("Das Bauwerk ist leer.")
+    if volume > MAX_VOLUME:
+        raise TooLarge(f"Das Bauwerk ist zu groß ({width}×{height}×{length}).")
+    return volume
+
+
+# ── Litematica ─────────────────────────────────────────────────────────────
+
+def _unpack_litematic(longs, bits: int, volume: int) -> np.ndarray:
+    """Litematica packt Indizes lückenlos über Long-Grenzen hinweg (nicht wie Minecraft-Chunks)."""
+    words = np.asarray(longs, dtype=np.int64).view(np.uint64)
+    words = np.append(words, np.uint64(0))
+    mask = np.uint64((1 << bits) - 1)
+    out = np.empty(volume, dtype=np.int32)
+    b = np.uint64(bits)
+    for start in range(0, volume, CHUNK):
+        idx = np.arange(start, min(volume, start + CHUNK), dtype=np.uint64)
+        offset = idx * b
+        word = (offset >> np.uint64(6)).astype(np.int64)
+        shift = offset & np.uint64(63)
+        low = words[word] >> shift
+        # Bits aus dem nächsten Long nur, wenn der Eintrag über die Grenze reicht (Shift 64 vermeiden)
+        crosses = (shift + b) > np.uint64(64)
+        high = np.zeros_like(low)
+        if crosses.any():
+            high[crosses] = words[word[crosses] + 1] << (np.uint64(64) - shift[crosses])
+        out[start:start + idx.shape[0]] = ((low | high) & mask).astype(np.int32)
+    return out
+
+
+def load_litematic(data: bytes) -> Structure:
+    root = _read_nbt(data)
+    regions = root.get("Regions")
+    if not regions:
+        raise StructureError("Die Litematic-Datei enthält keine Bereiche.")
+
+    palette_index: dict[str, int] = {}  # Zustand → gemeinsamer Index über alle Bereiche
+    all_pos: list[np.ndarray] = []
+    all_states: list[np.ndarray] = []
+    total = 0
+    for region in regions.values():
+        pos, size = region["Position"], region["Size"]
+        sx, sy, sz = int(size["x"]), int(size["y"]), int(size["z"])
+        width, height, length = abs(sx), abs(sy), abs(sz)
+        volume = _check_volume(width, height, length)
+        # negative Größe: Bereich erstreckt sich von Position in die negative Richtung
+        ox = int(pos["x"]) + (sx + 1 if sx < 0 else 0)
+        oy = int(pos["y"]) + (sy + 1 if sy < 0 else 0)
+        oz = int(pos["z"]) + (sz + 1 if sz < 0 else 0)
+
+        local = [_state_string(e["Name"], e.get("Properties")) for e in region["BlockStatePalette"]]
+        bits = max(2, math.ceil(math.log2(max(2, len(local)))))
+        longs = region["BlockStates"]
+        if len(longs) < math.ceil(volume * bits / 64):
+            raise StructureError("Die Litematic-Datei ist unvollständig.")
+        indices = _unpack_litematic(longs, bits, volume)
+
+        remap = np.array([palette_index.setdefault(s, len(palette_index)) for s in local], dtype=np.int32)
+        air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
+        indices = np.minimum(indices, len(local))  # kaputte Indizes zählen als Luft
+        solid = np.flatnonzero(~air[indices])
+        total += solid.shape[0]
+        if total > MAX_BLOCKS:
+            raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
+        # Litematica: index = (y * length + z) * width + x
+        x = solid % width
+        z = (solid // width) % length
+        y = solid // (width * length)
+        all_pos.append(np.stack([x + ox, y + oy, z + oz], axis=1).astype(np.int32))
+        all_states.append(remap[indices[solid]])
+
+    meta = root.get("Metadata") or {}
+    return _finish(list(palette_index), all_pos, all_states, int(root.get("MinecraftDataVersion", 0)),
+                   str(meta.get("Name", "")), str(meta.get("Author", "")), "litematic")
+
+
+# ── Sponge (.schem / neuere .schematic) ────────────────────────────────────
+
+def _decode_varints(raw: bytes, count: int) -> np.ndarray:
+    b = np.frombuffer(bytes(raw), dtype=np.uint8)
+    ends = np.flatnonzero((b & 0x80) == 0)
+    if ends.shape[0] < count:
+        raise StructureError("Die Blockdaten der Schematic sind unvollständig.")
+    ends = ends[:count]
+    starts = np.concatenate(([0], ends[:-1] + 1))
+    lengths = ends - starts + 1
+    if lengths.max(initial=1) > 5:
+        raise StructureError("Die Blockdaten der Schematic sind beschädigt.")
+    values = np.zeros(count, dtype=np.int64)
+    for k in range(int(lengths.max(initial=1))):
+        has = lengths > k
+        values[has] |= (b[starts[has] + k].astype(np.int64) & 0x7F) << (7 * k)
+    return values.astype(np.int32)
+
+
+def load_sponge(data: bytes) -> Structure:
+    root = _read_nbt(data)
+    schem = root.get("Schematic") if "Schematic" in root and hasattr(root.get("Schematic"), "keys") else root
+    if "Blocks" in schem and "Materials" in schem:
+        raise UnsupportedFormat("Altes Schematic-Format (vor Minecraft 1.13) wird nicht unterstützt.")
+    version = int(schem.get("Version", 1))
+    width, height, length = (int(schem["Width"]) & 0xFFFF, int(schem["Height"]) & 0xFFFF,
+                             int(schem["Length"]) & 0xFFFF)
+    volume = _check_volume(width, height, length)
+
+    if version >= 3:
+        blocks = schem.get("Blocks") or {}
+        palette_nbt, raw = blocks.get("Palette"), blocks.get("Data")
+    else:
+        palette_nbt, raw = schem.get("Palette"), schem.get("BlockData")
+    if palette_nbt is None or raw is None:
+        raise StructureError("Die Schematic enthält keine Blockdaten.")
+
+    size = max(int(v) for v in palette_nbt.values()) + 1 if len(palette_nbt) else 1
+    local = ["minecraft:air"] * size
+    for state, idx in palette_nbt.items():
+        name, _, props = str(state).partition("[")
+        local[int(idx)] = (name if ":" in name else f"minecraft:{name}") + (f"[{props}" if props else "")
+    raw_bytes = bytes(np.asarray(raw, dtype=np.int8).view(np.uint8))
+    indices = _decode_varints(raw_bytes, volume)
+
+    air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
+    indices = np.where((indices >= 0) & (indices < size), indices, size)
+    solid = np.flatnonzero(~air[indices])
+    if solid.shape[0] > MAX_BLOCKS:
+        raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
+    # Sponge: index = (y * length + z) * width + x
+    x = solid % width
+    z = (solid // width) % length
+    y = solid // (width * length)
+    meta = schem.get("Metadata") or {}
+    return _finish(local, [np.stack([x, y, z], axis=1).astype(np.int32)], [indices[solid].astype(np.int32)],
+                   int(schem.get("DataVersion", 0)), str(meta.get("Name", "")), str(meta.get("Author", "")),
+                   f"sponge{version}")
+
+
+def _finish(palette, all_pos, all_states, data_version, name, author, fmt) -> Structure:
+    positions = np.concatenate(all_pos) if all_pos else np.zeros((0, 3), np.int32)
+    states = np.concatenate(all_states) if all_states else np.zeros(0, np.int32)
+    if states.shape[0] == 0:
+        raise StructureError("Das Bauwerk enthält keine Blöcke.")
+    # Palette ohne Lücken (nur genutzte Zustände) und Bauwerk auf 0/0/0
+    used, states = np.unique(states, return_inverse=True)
+    palette = [palette[i] for i in used]
+    positions = positions - positions.min(axis=0)
+    size = tuple(int(v) + 1 for v in positions.max(axis=0))
+    return Structure(palette=palette, positions=positions.astype(np.int32), states=states.astype(np.int32),
+                     size=size, data_version=data_version, name=name, author=author, source_format=fmt)
+
+
+# ── Einstieg ───────────────────────────────────────────────────────────────
+
+EXTENSIONS = (".litematic", ".schem", ".schematic")
+
+
+def load(data: bytes, filename: str) -> Structure:
+    lower = (filename or "").lower()
+    if not data:
+        raise StructureError("Die Datei ist leer.")
+    if lower.endswith(".litematic"):
+        return load_litematic(data)
+    if lower.endswith((".schem", ".schematic")):
+        return load_sponge(data)
+    raise UnsupportedFormat("Nur .litematic, .schem und .schematic werden unterstützt.")
