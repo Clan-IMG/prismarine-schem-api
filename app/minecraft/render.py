@@ -6,6 +6,9 @@
   (asymmetrischer Frustum) – kleine Bauten rücken nah heran, große passen ganz hinein.
 - Blockschattierung wie im Spiel (oben hell, Seiten abgestuft), 4× MSAA und 2× Überabtastung,
   weicher Schatten darunter, transparenter Hintergrund, WebP.
+
+Zusätzliche Ansichten (`render_views`, z. B. für den Assistenten): alle vier Seiten und Schnitte von oben –
+alles oberhalb einer Stockwerkshöhe wird weggelassen, so sieht man die Räume innen.
 """
 from __future__ import annotations
 
@@ -27,6 +30,12 @@ FOV_Y = math.radians(28)
 PITCH = math.radians(30)
 YAWS = (45.0, 135.0, 225.0, 315.0)
 MARGIN = 0.06   # Rand um das Bauwerk (Anteil der Bildbreite)
+VIEW_W = int(os.getenv("VIEW_WIDTH", "768"))
+VIEW_H = int(os.getenv("VIEW_HEIGHT", "480"))
+VIEW_SUPERSAMPLE = 2
+CUT_PITCH = math.radians(58)   # Schnitte steiler von oben – man schaut in die Räume
+MAX_CUTS = 3
+VIEW_BACKGROUND = (226, 230, 235, 255)  # neutral hell: Bildmodelle lesen Transparenz unterschiedlich
 _LOCK = threading.Lock()  # llvmpipe nutzt ohnehin alle Kerne – Renderings nacheinander
 
 VERTEX = """
@@ -47,11 +56,13 @@ FRAGMENT = """
 uniform sampler2DArray tiles;
 uniform vec2 grid;
 uniform bool alpha_mask;
+uniform float cut_y;
 in vec2 v_uv;
 in vec3 v_pos;
 out vec4 color;
 void main() {
     // Atlas-UV → Kachel + Position in der Kachel; jede Kachel hat eigene Mipmaps (kein Moiré, kein Überlaufen)
+    if (v_pos.y > cut_y) discard;  // Schnittansicht: alles darüber weglassen
     vec2 g = v_uv * grid;
     vec2 cell = floor(g);
     float layer = (grid.y - 1.0 - cell.y) * grid.x + cell.x;
@@ -126,14 +137,15 @@ class _Scene:
         self.texture.anisotropy = 8.0
         self.prog["grid"].value = (float(cols), float(rows))
         self.prog["alpha_mask"].value = mesh.alpha_mask
+        self.prog["cut_y"].value = 1e9
         w, h, l = mesh.size
         self.center = np.array([w / 2, h / 2, l / 2])
         self.radius = 0.5 * math.sqrt(w * w + h * h + l * l)
 
-    def matrices(self, yaw_deg: float, aspect: float) -> np.ndarray:
+    def matrices(self, yaw_deg: float, aspect: float, pitch: float = PITCH) -> np.ndarray:
         yaw = math.radians(yaw_deg)
         distance = self.radius / math.sin(FOV_Y / 2) * 1.05
-        direction = np.array([math.cos(PITCH) * math.sin(yaw), math.sin(PITCH), math.cos(PITCH) * math.cos(yaw)])
+        direction = np.array([math.cos(pitch) * math.sin(yaw), math.sin(pitch), math.cos(pitch) * math.cos(yaw)])
         eye = self.center + direction * distance
         near = max(0.05, distance - self.radius * 1.2)
         far = distance + self.radius * 1.2
@@ -199,6 +211,88 @@ def _with_shadow(img: Image.Image) -> Image.Image:
     return canvas
 
 
+def _framed(scene: _Scene, yaw: float, aspect: float, pitch: float = PITCH) -> np.ndarray | None:
+    """Kamera so zuschneiden, dass das (sichtbare) Bauwerk das Bild füllt; None = nichts im Bild."""
+    base = scene.matrices(yaw, aspect, pitch)
+    rect = _ndc_bounds(scene.draw(base, PROBE_W, PROBE_H, 0))
+    if rect is None:
+        return None
+    # Seitenverhältnis: NDC-x ist bezogen auf die Breite, NDC-y auf die Höhe
+    x0, x1, y0, y1 = rect
+    half_w, half_h = (x1 - x0) / 2, (y1 - y0) / 2
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    half = max(half_w, half_h) * (1 + MARGIN * 2)
+    fit = np.identity(4)
+    fit[0, 0], fit[0, 3] = 1 / half, -cx / half
+    fit[1, 1], fit[1, 3] = 1 / half, -cy / half
+    return fit @ base
+
+
+def cut_heights(mesh: Mesh) -> list[float]:
+    """Schnitthöhen für Innenansichten: knapp über den Böden der Stockwerke.
+
+    Böden = Höhen mit vielen waagerechten Flächen. Geschnitten wird 2,5 Blöcke darüber (Wände stehen noch,
+    Decke und alles darüber fehlen). Das oberste Niveau (meist Dach) zählt nicht."""
+    height = mesh.size[1]
+    if height < 4 or mesh.positions.shape[0] < 4:
+        return []
+    quads = mesh.positions.reshape(-1, 4, 3)
+    ys = quads[..., 1]
+    flat = np.all(np.abs(ys - ys[:, :1]) < 1e-4, axis=1) & np.all(np.abs(ys - np.round(ys)) < 1e-4, axis=1)
+    levels = np.round(ys[flat, 0]).astype(np.int64)
+    if levels.size == 0:
+        return []
+    counts = np.bincount(levels, minlength=height + 1)
+    order = [int(y) for y in np.argsort(counts)[::-1] if counts[y] >= counts.max() * 0.2 and y <= height - 3]
+    chosen: list[int] = []
+    for y in order:
+        if all(abs(y - c) >= 3 for c in chosen):
+            chosen.append(y)
+        if len(chosen) == MAX_CUTS:
+            break
+    if not chosen:
+        chosen = [int(height * 0.35), int(height * 0.65)]
+    return [min(c + 2.5, height - 0.5) for c in sorted(chosen)]
+
+
+def _finish(raw: np.ndarray, width: int, height: int, background: tuple[int, int, int, int] | None) -> Image.Image:
+    image = _with_shadow(Image.fromarray(raw, "RGBA").resize((width, height), Image.LANCZOS))
+    if background is None:
+        return image
+    canvas = Image.new("RGBA", image.size, background)
+    canvas.alpha_composite(image)
+    return canvas.convert("RGB")
+
+
+def render_views(mesh: Mesh, width: int = VIEW_W, height: int = VIEW_H) -> list[tuple[dict, bytes]]:
+    """Alle vier Seiten + Schnitte von oben, je WebP auf neutralem Hintergrund.
+
+    Rückgabe: [({"kind": "aussen"|"schnitt", "yaw": …, "cut": Höhe|None, "file": …}, Bytes)]"""
+    plan: list[tuple[str, float, float | None, float]] = [("aussen", yaw, None, PITCH) for yaw in YAWS]
+    plan += [("schnitt", 45.0, cut, CUT_PITCH) for cut in cut_heights(mesh)]
+    out: list[tuple[dict, bytes]] = []
+    with _LOCK:
+        ctx = _context()
+        try:
+            scene = _Scene(ctx, mesh)
+            samples = min(4, ctx.max_samples)
+            aspect = width / height
+            for kind, yaw, cut, pitch in plan:
+                scene.prog["cut_y"].value = cut if cut is not None else 1e9
+                mvp = _framed(scene, yaw, aspect, pitch)
+                if mvp is None:
+                    continue
+                raw = scene.draw(mvp, width * VIEW_SUPERSAMPLE, height * VIEW_SUPERSAMPLE, samples)
+                image = _finish(raw, width, height, VIEW_BACKGROUND)
+                buf = io.BytesIO()
+                image.save(buf, format="WEBP", quality=82, method=4)
+                name = f"views/{kind}-{int(yaw):03d}" + (f"-y{int(cut)}" if cut is not None else "") + ".webp"
+                out.append(({"kind": kind, "yaw": yaw, "cut": cut, "file": name}, buf.getvalue()))
+        finally:
+            ctx.release()
+    return out
+
+
 def render_thumbnail(mesh: Mesh, width: int = THUMB_W, height: int = THUMB_H) -> tuple[bytes, float]:
     """WebP-Bytes und gewählte Blickrichtung (Grad)."""
     with _LOCK:
@@ -208,20 +302,9 @@ def render_thumbnail(mesh: Mesh, width: int = THUMB_W, height: int = THUMB_H) ->
             aspect = width / height
             best = None
             for yaw in YAWS:
-                base = scene.matrices(yaw, aspect)
-                probe = scene.draw(base, PROBE_W, PROBE_H, 0)
-                rect = _ndc_bounds(probe)
-                if rect is None:
+                mvp = _framed(scene, yaw, aspect)
+                if mvp is None:
                     continue
-                # Seitenverhältnis: NDC-x ist bezogen auf die Breite, NDC-y auf die Höhe
-                x0, x1, y0, y1 = rect
-                half_w, half_h = (x1 - x0) / 2, (y1 - y0) / 2
-                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-                half = max(half_w, half_h) * (1 + MARGIN * 2)
-                fit = np.identity(4)
-                fit[0, 0], fit[0, 3] = 1 / half, -cx / half
-                fit[1, 1], fit[1, 3] = 1 / half, -cy / half
-                mvp = fit @ base
                 framed = scene.draw(mvp, PROBE_W, PROBE_H, 0)
                 score = _score(framed)
                 if best is None or score > best[0]:
@@ -234,8 +317,7 @@ def render_thumbnail(mesh: Mesh, width: int = THUMB_W, height: int = THUMB_H) ->
         finally:
             ctx.release()
 
-    image = Image.fromarray(big, "RGBA").resize((width, height), Image.LANCZOS)
-    image = _with_shadow(image)
+    image = _finish(big, width, height, None)
     out = io.BytesIO()
     image.save(out, format="WEBP", quality=88, method=4)
     return out.getvalue(), yaw

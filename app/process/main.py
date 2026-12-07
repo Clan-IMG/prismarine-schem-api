@@ -4,6 +4,7 @@ Inhalt des ZIPs:
 - info.json          Kennzahlen (Maße, Blöcke, Materialien), gewählte Ansicht, Modellgröße
 - thumbnail.webp     Vorschaubild 16:10, transparenter Hintergrund
 - model.glb          3D-Modell (KHR_mesh_quantization, Einheit = 1 Block)
+- views/*.webp       weitere Ansichten (vier Seiten + Schnitte von oben), Liste in info.json → views
 - converted.litematic  nur bei .schem/.schematic: dieselbe Datei als Litematica
 
 Fehler als JSON mit `code`, damit Aufrufer passend reagieren können:
@@ -38,6 +39,17 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"code": code, "detail": message})
 
 
+def _views(model) -> list:
+    """Zusatzansichten sind Beiwerk: Fehler hier dürfen die Vorschau nicht verhindern."""
+    if os.getenv("RENDER_VIEWS", "1") == "0":
+        return []
+    try:
+        return render.render_views(model)
+    except Exception:
+        logger.exception("Zusatzansichten fehlgeschlagen")
+        return []
+
+
 def _process(data: bytes, filename: str, want_converted: bool) -> bytes:
     started = time.monotonic()
     timings: dict[str, float] = {}
@@ -54,12 +66,14 @@ def _process(data: bytes, filename: str, want_converted: bool) -> bytes:
     title = build.name or os.path.splitext(filename)[0]
     glb = step("glb", mesh.to_glb, model, title)
     thumbnail, yaw = step("render", render.render_thumbnail, model)
+    views = step("views", _views, model)
     details = step("info", info.describe, build)
     converted = None
     if want_converted and build.source_format != "litematic":
         converted = step("convert", litematic_writer.to_litematic, build, title)
     details.update({
         "view": {"yaw": yaw},
+        "views": [meta for meta, _ in views],
         "model": {"quads": model.quad_count, "bytes": len(glb)},
         "converted": converted is not None,
         "seconds": round(time.monotonic() - started, 2),
@@ -69,6 +83,8 @@ def _process(data: bytes, filename: str, want_converted: bool) -> bytes:
     with zipfile.ZipFile(out, "w") as zf:
         zf.writestr("info.json", json.dumps(details, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("thumbnail.webp", thumbnail, compress_type=zipfile.ZIP_STORED)
+        for meta, data in views:
+            zf.writestr(meta["file"], data, compress_type=zipfile.ZIP_STORED)
         # schnellste Stufe: 0,2 s statt 1 s bei ~6 % mehr Daten (die API packt fürs Speichern ohnehin neu)
         zf.writestr("model.glb", glb, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
         if converted is not None:
