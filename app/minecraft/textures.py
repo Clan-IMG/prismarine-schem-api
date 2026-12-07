@@ -60,7 +60,12 @@ def _disk_write(kind: str, rel: str, ext: str, data: bytes) -> None:
     except OSError as exc:
         logger.debug("asset cache write failed %s (%s)", path, exc)
 def _known_missing(kind: str, rel: str, ext: str) -> bool:
-    """404 merken: Kandidaten, die es in dieser Version nicht gibt, nicht bei jedem Auftrag neu anfragen."""
+    """404 merken: Kandidaten, die es in dieser Version nicht gibt, nicht bei jedem Auftrag neu anfragen.
+    Liegt das vollständige Asset-Paket vor (bundle.py), fehlt alles, was nicht auf der Platte ist – kein Netz."""
+    from app.minecraft import bundle
+
+    if bundle.complete():
+        return True
     return _disk_path(kind, rel, ext + ".missing").exists()
 
 

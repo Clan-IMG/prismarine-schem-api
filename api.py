@@ -18,6 +18,9 @@ from app.auth import verify_bearer_token
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting API...")
+    # Minecraft-Spieldateien einmalig als Paket laden (Vorschau/3D brauchen dann kein Netz mehr)
+    from app.minecraft import bundle
+    bundle.ensure_in_background()
     yield
 
     logger.info("Shutting down...")
