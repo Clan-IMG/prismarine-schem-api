@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 from app.health.main import router as health_router
 from app.convert.main import router as convert_router
+from app.process.main import router as process_router
 from app.auth import verify_bearer_token
 
 @asynccontextmanager
@@ -45,6 +46,9 @@ app.include_router(health_router, tags=["health"])
 
 # /api/v1/convert
 app.include_router(convert_router)
+
+# /api/v1/process (Vorschaubild, 3D-Modell, Kennzahlen, Umwandlung in .litematic)
+app.include_router(process_router)
 
 @app.get("/")
 def root():

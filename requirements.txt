@@ -18,3 +18,5 @@ aioboto3>=12.0.0
 docker>=7.0.0
 aiofiles>=23.0.0
 aiosmtplib>=3.0.0
+numpy>=1.26
+moderngl>=5.10
