@@ -151,8 +151,12 @@ def test_process_endpoint():
     res = client.post("/api/v1/process", files=files, headers=auth)
     assert res.status_code == 200, res.text
     zf = zipfile.ZipFile(io.BytesIO(res.content))
-    assert set(zf.namelist()) == {"info.json", "thumbnail.webp", "model.glb", "converted.litematic"}
     details = json.loads(zf.read("info.json"))
+    views = {v["file"] for v in details["views"]}
+    assert set(zf.namelist()) == {"info.json", "thumbnail.webp", "model.glb", "converted.litematic"} | views
+    # Haus 2 Blöcke hoch → keine Schnitte, aber alle vier Seiten
+    assert [v["kind"] for v in details["views"]] == ["aussen"] * 4
+    assert all(zf.read(f)[8:12] == b"WEBP" for f in views)
     assert details["size"] == {"x": 4, "y": 2, "z": 3} and details["blocks"] == len(HOUSE)
     assert details["materials"][0] == {"id": "minecraft:stone_bricks", "name": "Steinziegel", "count": 12, "stack": 64}
     assert zf.read("thumbnail.webp")[8:12] == b"WEBP"

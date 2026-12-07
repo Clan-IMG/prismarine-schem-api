@@ -4,6 +4,7 @@ Inhalt des ZIPs:
 - info.json          Kennzahlen (Maße, Blöcke, Materialien), gewählte Ansicht, Modellgröße
 - thumbnail.webp     Vorschaubild 16:10, transparenter Hintergrund
 - model.glb          3D-Modell (KHR_mesh_quantization, Einheit = 1 Block)
+- views/*.webp       weitere Ansichten (vier Seiten + Schnitte von oben), Liste in info.json → views
 - converted.litematic  nur bei .schem/.schematic: dieselbe Datei als Litematica
 
 Fehler als JSON mit `code`, damit Aufrufer passend reagieren können:
@@ -23,7 +24,7 @@ from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from app.minecraft import info, litematic_writer, mesh, render, structure
+from app.minecraft import bundle, info, litematic_writer, mesh, render, structure
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Process"])
@@ -38,31 +39,58 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"code": code, "detail": message})
 
 
+def _views(model) -> list:
+    """Zusatzansichten sind Beiwerk: Fehler hier dürfen die Vorschau nicht verhindern."""
+    if os.getenv("RENDER_VIEWS", "1") == "0":
+        return []
+    try:
+        return render.render_views(model)
+    except Exception:
+        logger.exception("Zusatzansichten fehlgeschlagen")
+        return []
+
+
 def _process(data: bytes, filename: str, want_converted: bool) -> bytes:
     started = time.monotonic()
-    build = structure.load(data, filename)
-    model = mesh.build_mesh(build)
-    glb = mesh.to_glb(model, build.name or os.path.splitext(filename)[0])
-    thumbnail, yaw = render.render_thumbnail(model)
-    details = info.describe(build)
+    timings: dict[str, float] = {}
+
+    def step(name, fn, *args):
+        t = time.monotonic()
+        result = fn(*args)
+        timings[name] = round(time.monotonic() - t, 2)
+        return result
+
+    step("assets", bundle.ensure)  # direkt nach dem Start: kurz aufs Paket warten statt einzeln nachzuladen
+    build = step("load", structure.load, data, filename)
+    model = step("mesh", mesh.build_mesh, build)
+    title = build.name or os.path.splitext(filename)[0]
+    glb = step("glb", mesh.to_glb, model, title)
+    thumbnail, yaw = step("render", render.render_thumbnail, model)
+    views = step("views", _views, model)
+    details = step("info", info.describe, build)
     converted = None
     if want_converted and build.source_format != "litematic":
-        converted = litematic_writer.to_litematic(build, build.name or os.path.splitext(filename)[0])
+        converted = step("convert", litematic_writer.to_litematic, build, title)
     details.update({
         "view": {"yaw": yaw},
+        "views": [meta for meta, _ in views],
         "model": {"quads": model.quad_count, "bytes": len(glb)},
         "converted": converted is not None,
         "seconds": round(time.monotonic() - started, 2),
+        "timings": timings,
     })
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as zf:
         zf.writestr("info.json", json.dumps(details, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("thumbnail.webp", thumbnail, compress_type=zipfile.ZIP_STORED)
-        zf.writestr("model.glb", glb, compress_type=zipfile.ZIP_DEFLATED)
+        for meta, data in views:
+            zf.writestr(meta["file"], data, compress_type=zipfile.ZIP_STORED)
+        # schnellste Stufe: 0,2 s statt 1 s bei ~6 % mehr Daten (die API packt fürs Speichern ohnehin neu)
+        zf.writestr("model.glb", glb, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
         if converted is not None:
             zf.writestr("converted.litematic", converted, compress_type=zipfile.ZIP_STORED)  # schon gzip
-    logger.info("process %s: %d blocks, %d quads, %.2fs", filename, build.block_count, model.quad_count,
-                time.monotonic() - started)
+    logger.info("process %s: %d blocks, %d quads, %.2fs %s", filename, build.block_count, model.quad_count,
+                time.monotonic() - started, timings)
     return out.getvalue()
 
 

@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 MAX_NBT_BYTES = int(os.getenv("MAX_NBT_BYTES", str(256 * 1024 * 1024)))
-MAX_VOLUME = int(os.getenv("MAX_VOLUME", str(64_000_000)))
+# Entpacken läuft abschnittsweise (Speicher ∝ Blöcke, nicht Volumen): 512 Mio. Zellen ≈ Plot 1024×512×1024 halb
+MAX_VOLUME = int(os.getenv("MAX_VOLUME", str(512_000_000)))
 MAX_BLOCKS = int(os.getenv("MAX_BLOCKS", str(2_000_000)))
 AIR = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 CHUNK = 4_000_000  # Zellen je Durchgang beim Entpacken (begrenzt den Speicher)
@@ -96,12 +97,12 @@ def _check_volume(width: int, height: int, length: int) -> int:
 
 # ── Litematica ─────────────────────────────────────────────────────────────
 
-def _unpack_litematic(longs, bits: int, volume: int) -> np.ndarray:
-    """Litematica packt Indizes lückenlos über Long-Grenzen hinweg (nicht wie Minecraft-Chunks)."""
+def _iter_litematic(longs, bits: int, volume: int):
+    """Litematica packt Indizes lückenlos über Long-Grenzen hinweg (nicht wie Minecraft-Chunks).
+    Liefert (Start, Indizes) je Abschnitt – nie das ganze Volumen auf einmal (Plots sind meist Luft)."""
     words = np.asarray(longs, dtype=np.int64).view(np.uint64)
     words = np.append(words, np.uint64(0))
     mask = np.uint64((1 << bits) - 1)
-    out = np.empty(volume, dtype=np.int32)
     b = np.uint64(bits)
     for start in range(0, volume, CHUNK):
         idx = np.arange(start, min(volume, start + CHUNK), dtype=np.uint64)
@@ -114,8 +115,26 @@ def _unpack_litematic(longs, bits: int, volume: int) -> np.ndarray:
         high = np.zeros_like(low)
         if crosses.any():
             high[crosses] = words[word[crosses] + 1] << (np.uint64(64) - shift[crosses])
-        out[start:start + idx.shape[0]] = ((low | high) & mask).astype(np.int32)
-    return out
+        yield start, ((low | high) & mask).astype(np.int32)
+
+
+def _solid_cells(chunks, air: np.ndarray, palette_size: int):
+    """Abschnittsweise: Zellindizes und Paletten-Indizes aller Nicht-Luft-Blöcke."""
+    cells: list[np.ndarray] = []
+    states: list[np.ndarray] = []
+    total = 0
+    for start, values in chunks:
+        values = np.where((values >= 0) & (values < palette_size), values, palette_size)  # kaputt → Luft
+        solid = np.flatnonzero(~air[values])
+        if solid.shape[0]:
+            total += solid.shape[0]
+            if total > MAX_BLOCKS:
+                raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
+            cells.append(solid.astype(np.int64) + start)
+            states.append(values[solid])
+    if not cells:
+        return np.zeros(0, np.int64), np.zeros(0, np.int32)
+    return np.concatenate(cells), np.concatenate(states)
 
 
 def load_litematic(data: bytes) -> Structure:
@@ -143,12 +162,9 @@ def load_litematic(data: bytes) -> Structure:
         longs = region["BlockStates"]
         if len(longs) < math.ceil(volume * bits / 64):
             raise StructureError("Die Litematic-Datei ist unvollständig.")
-        indices = _unpack_litematic(longs, bits, volume)
-
         remap = np.array([palette_index.setdefault(s, len(palette_index)) for s in local], dtype=np.int32)
         air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
-        indices = np.minimum(indices, len(local))  # kaputte Indizes zählen als Luft
-        solid = np.flatnonzero(~air[indices])
+        solid, values = _solid_cells(_iter_litematic(longs, bits, volume), air, len(local))
         total += solid.shape[0]
         if total > MAX_BLOCKS:
             raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
@@ -157,7 +173,7 @@ def load_litematic(data: bytes) -> Structure:
         z = (solid // width) % length
         y = solid // (width * length)
         all_pos.append(np.stack([x + ox, y + oy, z + oz], axis=1).astype(np.int32))
-        all_states.append(remap[indices[solid]])
+        all_states.append(remap[values])
 
     meta = root.get("Metadata") or {}
     return _finish(list(palette_index), all_pos, all_states, int(root.get("MinecraftDataVersion", 0)),
@@ -166,21 +182,29 @@ def load_litematic(data: bytes) -> Structure:
 
 # ── Sponge (.schem / neuere .schematic) ────────────────────────────────────
 
-def _decode_varints(raw: bytes, count: int) -> np.ndarray:
-    b = np.frombuffer(bytes(raw), dtype=np.uint8)
-    ends = np.flatnonzero((b & 0x80) == 0)
-    if ends.shape[0] < count:
-        raise StructureError("Die Blockdaten der Schematic sind unvollständig.")
-    ends = ends[:count]
-    starts = np.concatenate(([0], ends[:-1] + 1))
-    lengths = ends - starts + 1
-    if lengths.max(initial=1) > 5:
-        raise StructureError("Die Blockdaten der Schematic sind beschädigt.")
-    values = np.zeros(count, dtype=np.int64)
-    for k in range(int(lengths.max(initial=1))):
-        has = lengths > k
-        values[has] |= (b[starts[has] + k].astype(np.int64) & 0x7F) << (7 * k)
-    return values.astype(np.int32)
+VARINT_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _iter_varints(raw: bytes, count: int):
+    """Sponge-Blockdaten (Varints) abschnittsweise dekodieren → (Start, Werte)."""
+    b = np.frombuffer(raw, dtype=np.uint8)
+    pos = produced = 0
+    while produced < count:
+        seg = b[pos:pos + VARINT_CHUNK_BYTES]
+        ends = np.flatnonzero((seg & 0x80) == 0)[: count - produced]
+        if ends.shape[0] == 0:
+            raise StructureError("Die Blockdaten der Schematic sind unvollständig.")
+        starts = np.concatenate(([0], ends[:-1] + 1))
+        lengths = ends - starts + 1
+        if lengths.max(initial=1) > 5:
+            raise StructureError("Die Blockdaten der Schematic sind beschädigt.")
+        values = np.zeros(ends.shape[0], dtype=np.int64)
+        for k in range(int(lengths.max(initial=1))):
+            has = lengths > k
+            values[has] |= (seg[starts[has] + k].astype(np.int64) & 0x7F) << (7 * k)
+        yield produced, values.astype(np.int32)
+        produced += ends.shape[0]
+        pos += int(ends[-1]) + 1
 
 
 def load_sponge(data: bytes) -> Structure:
@@ -206,20 +230,15 @@ def load_sponge(data: bytes) -> Structure:
     for state, idx in palette_nbt.items():
         name, _, props = str(state).partition("[")
         local[int(idx)] = (name if ":" in name else f"minecraft:{name}") + (f"[{props}" if props else "")
-    raw_bytes = bytes(np.asarray(raw, dtype=np.int8).view(np.uint8))
-    indices = _decode_varints(raw_bytes, volume)
-
+    raw_bytes = np.asarray(raw, dtype=np.int8).view(np.uint8).tobytes()
     air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
-    indices = np.where((indices >= 0) & (indices < size), indices, size)
-    solid = np.flatnonzero(~air[indices])
-    if solid.shape[0] > MAX_BLOCKS:
-        raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
+    solid, values = _solid_cells(_iter_varints(raw_bytes, volume), air, size)
     # Sponge: index = (y * length + z) * width + x
     x = solid % width
     z = (solid // width) % length
     y = solid // (width * length)
     meta = schem.get("Metadata") or {}
-    return _finish(local, [np.stack([x, y, z], axis=1).astype(np.int32)], [indices[solid].astype(np.int32)],
+    return _finish(local, [np.stack([x, y, z], axis=1).astype(np.int32)], [values.astype(np.int32)],
                    int(schem.get("DataVersion", 0)), str(meta.get("Name", "")), str(meta.get("Author", "")),
                    f"sponge{version}")
 

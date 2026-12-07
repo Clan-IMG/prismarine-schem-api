@@ -18,8 +18,12 @@ services:
       # Blockmodelle, Texturen und Sprachdatei – einmal geladen, bleiben über Neustarts erhalten
       - mc_assets:/app/data/mc-assets
     networks:
-      - network
-      - coolify
+      network: {}
+      coolify:
+        # eindeutiger interner Name: die Clan-IMG-API ruft Prismarine direkt im Docker-Netz auf
+        # (http://prismarine-schem-api:8000) statt über Cloudflare (100-s-Grenze, Umweg übers Internet)
+        aliases:
+          - prismarine-schem-api
     restart: unless-stopped
 
   mariadb:

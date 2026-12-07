@@ -20,19 +20,20 @@ LITEMATIC_SUBVERSION = 1
 FALLBACK_DATA_VERSION = 3700  # 1.20.4, falls die Quelle keinen Datenstand mitbringt
 
 
-def _pack(indices: np.ndarray, bits: int) -> np.ndarray:
-    volume = indices.shape[0]
+def _pack(cells: np.ndarray, values: np.ndarray, volume: int, bits: int) -> np.ndarray:
+    """Litematica-Bitpacking nur für belegte Zellen (Luft = 0 → keine Bits zu setzen).
+    Kein Voll-Array in Volumengröße: ein großer Plot ist überwiegend Luft."""
     words = np.zeros(math.ceil(volume * bits / 64) + 1, dtype=np.uint64)
     b = np.uint64(bits)
-    for start in range(0, volume, CHUNK):
-        values = indices[start:start + CHUNK].astype(np.uint64)
-        offset = np.arange(start, start + values.shape[0], dtype=np.uint64) * b
+    for start in range(0, cells.shape[0], CHUNK):
+        v = values[start:start + CHUNK].astype(np.uint64)
+        offset = cells[start:start + CHUNK].astype(np.uint64) * b
         word = (offset >> np.uint64(6)).astype(np.int64)
         shift = offset & np.uint64(63)
-        np.bitwise_or.at(words, word, values << shift)
+        np.bitwise_or.at(words, word, v << shift)
         crosses = (shift + b) > np.uint64(64)
         if crosses.any():
-            np.bitwise_or.at(words, word[crosses] + 1, values[crosses] >> (np.uint64(64) - shift[crosses]))
+            np.bitwise_or.at(words, word[crosses] + 1, v[crosses] >> (np.uint64(64) - shift[crosses]))
     return words[:-1].view(np.int64)
 
 
@@ -59,8 +60,7 @@ def to_litematic(structure: Structure, name: str = "", author: str = "Clan IMG")
     volume = width * height * length
     palette = ["minecraft:air", *structure.palette]
     x, y, z = structure.positions[:, 0], structure.positions[:, 1], structure.positions[:, 2]
-    dense = np.zeros(volume, dtype=np.int32)
-    dense[(y.astype(np.int64) * length + z) * width + x] = structure.states + 1
+    cells = (y.astype(np.int64) * length + z) * width + x
     bits = max(2, math.ceil(math.log2(len(palette))))
 
     now = Long(int(time.time() * 1000))
@@ -68,7 +68,7 @@ def to_litematic(structure: Structure, name: str = "", author: str = "Clan IMG")
         "Position": Compound({"x": Int(0), "y": Int(0), "z": Int(0)}),
         "Size": Compound({"x": Int(width), "y": Int(height), "z": Int(length)}),
         "BlockStatePalette": List[Compound]([_block_state(s) for s in palette]),
-        "BlockStates": LongArray(_pack(dense, bits)),
+        "BlockStates": LongArray(_pack(cells, structure.states + 1, volume, bits)),
         "TileEntities": List[Compound]([]),
         "Entities": List[Compound]([]),
         "PendingBlockTicks": List[Compound]([]),
