@@ -59,6 +59,15 @@ def _disk_write(kind: str, rel: str, ext: str, data: bytes) -> None:
         tmp.replace(path)
     except OSError as exc:
         logger.debug("asset cache write failed %s (%s)", path, exc)
+def _known_missing(kind: str, rel: str, ext: str) -> bool:
+    """404 merken: Kandidaten, die es in dieser Version nicht gibt, nicht bei jedem Auftrag neu anfragen."""
+    return _disk_path(kind, rel, ext + ".missing").exists()
+
+
+def _mark_missing(kind: str, rel: str, ext: str) -> None:
+    _disk_write(kind, rel, ext + ".missing", b"")
+
+
 PARALLEL_DOWNLOADS = 16
 
 # Face directions. Must match litematic_to_glb._DIRECTIONS.
@@ -259,7 +268,7 @@ def _fetch_json(kind: str, rel_path: str) -> dict[str, Any] | None:
             data = _json.loads(cached_raw)
         except ValueError:
             data = None
-    if data is None:
+    if data is None and not _known_missing(kind, rel, "json"):
         url = _asset_url(kind, rel, "json")
         try:
             resp = _HTTP.get(url, timeout=HTTP_TIMEOUT)
@@ -272,6 +281,8 @@ def _fetch_json(kind: str, rel_path: str) -> dict[str, Any] | None:
                     _disk_write(kind, rel, "json", resp.content)
                 except Exception:
                     data = None
+            elif resp.status_code == 404:
+                _mark_missing(kind, rel, "json")
 
     with _LOCK:
         _JSON_CACHE[key] = data
@@ -1056,6 +1067,8 @@ def _fetch_texture(tex_name: str) -> Image.Image | None:
                     break
                 except Exception:
                     pass
+            if _known_missing("textures", rel, "png"):
+                continue
             url = _asset_url("textures", rel, "png")
             resp = None
             for _attempt in range(2):
@@ -1065,8 +1078,10 @@ def _fetch_texture(tex_name: str) -> Image.Image | None:
                     logger.debug("block_textures: texture GET failed %s (%s)", url, exc)
                     resp = None
                     continue
-                if resp.status_code == 200 and resp.content:
+                if (resp.status_code == 200 and resp.content) or resp.status_code == 404:
                     break
+            if resp is not None and resp.status_code == 404:
+                _mark_missing("textures", rel, "png")
             if resp is None or resp.status_code != 200 or not resp.content:
                 continue
 

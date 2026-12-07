@@ -10,6 +10,13 @@ services:
     environment:
       - API_TOKEN=${API_TOKEN}
       - UVICORN_WORKERS=${UVICORN_WORKERS:-2}
+      - MINECRAFT_VERSION=${MINECRAFT_VERSION:-1.21.11}
+      - MAX_UPLOAD_BYTES=${MAX_UPLOAD_BYTES:-26214400}
+      - PROCESS_CONCURRENCY=${PROCESS_CONCURRENCY:-1}
+      - ASSET_CACHE_DIR=/app/data/mc-assets
+    volumes:
+      # Blockmodelle, Texturen und Sprachdatei – einmal geladen, bleiben über Neustarts erhalten
+      - mc_assets:/app/data/mc-assets
     networks:
       - network
       - coolify
@@ -51,3 +58,4 @@ networks:
 
 volumes:
   mysql_data:
+  mc_assets:

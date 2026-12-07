@@ -1,6 +1,8 @@
 FROM python:3.11-slim
 
-RUN apt update && apt install -y curl iputils-ping gcc libffi-dev
+# libegl1/libegl-mesa0/libgl1-mesa-dri: OpenGL ohne Bildschirm (Mesa llvmpipe) für die Vorschaubilder
+RUN apt update && apt install -y --no-install-recommends curl iputils-ping gcc libffi-dev libegl1 libegl-mesa0 libgl1-mesa-dri \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
