@@ -116,7 +116,11 @@ def test_mesh_culls_hidden_faces_and_writes_glb():
     json_len = struct.unpack("<I", glb[12:16])[0]
     doc = json.loads(glb[20:20 + json_len])
     assert doc["extensionsRequired"] == ["KHR_mesh_quantization"]
-    assert doc["accessors"][2]["count"] == 10 * 6
+    # zusammengefasst: Ober-/Unterseite und beide Längsseiten je 1 Rechteck statt 2 → 6 statt 10 Flächen
+    assert doc["extras"]["quads"] == 6
+    prim = doc["meshes"][0]["primitives"]
+    assert len(prim) == 1 and "_TILE" in prim[0]["attributes"]
+    assert doc["materials"][0]["doubleSided"] is False
 
 
 def test_glass_next_to_glass_is_culled():
