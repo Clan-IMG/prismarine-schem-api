@@ -139,6 +139,71 @@ def _solid_cells(chunks, air: np.ndarray, palette_size: int):
     return np.concatenate(cells), np.concatenate(states)
 
 
+def _shell_cells(make_chunks, volume: int, air: np.ndarray, palette_size: int,
+                 width: int, height: int, length: int):
+    """Für Bauwerke mit mehr Blöcken als MAX_BLOCKS: nur die sichtbare Hülle (feste Blöcke mit mindestens einer
+    Luft-/Außenseite) kommt in die Geometrie – innen liegende Blöcke sieht man nie. Die Zahl aller Blöcke bleibt
+    für die Materialliste erhalten (`counts` je Palettenzustand, alle festen Blöcke).
+    Speicher: ein Byte je Zelle des Volumens (höchstens MAX_VOLUME)."""
+    occupied = np.zeros(volume, dtype=bool)
+    counts = np.zeros(palette_size + 1, dtype=np.int64)
+    for start, values in make_chunks():
+        values = np.where((values >= 0) & (values < palette_size), values, palette_size)
+        solid = ~air[values]
+        occupied[start:start + values.shape[0]] = solid
+        counts += np.bincount(values[solid], minlength=palette_size + 1)
+    grid = occupied.reshape(height, length, width)
+    plane = length * width
+    cells: list[np.ndarray] = []
+    total = 0
+    empty = np.zeros((length, width), dtype=bool)
+    for y in range(height):
+        here = grid[y]
+        if not here.any():
+            continue
+        below = grid[y - 1] if y > 0 else empty
+        above = grid[y + 1] if y + 1 < height else empty
+        inner = here & below & above
+        inner[1:, :] &= here[:-1, :]
+        inner[0, :] = False
+        inner[:-1, :] &= here[1:, :]
+        inner[-1, :] = False
+        inner[:, 1:] &= here[:, :-1]
+        inner[:, 0] = False
+        inner[:, :-1] &= here[:, 1:]
+        inner[:, -1] = False
+        visible = np.flatnonzero((here & ~inner).ravel()) + y * plane
+        total += visible.shape[0]
+        if total > MAX_BLOCKS:
+            raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} sichtbare Blöcke.".replace(",", "."))
+        cells.append(visible.astype(np.int64))
+    del occupied, grid
+    if not cells:
+        return np.zeros(0, np.int64), np.zeros(0, np.int32), counts[:palette_size]
+    cells_all = np.concatenate(cells)
+    states = np.zeros(cells_all.shape[0], dtype=np.int32)
+    for start, values in make_chunks():
+        lo, hi = np.searchsorted(cells_all, [start, start + values.shape[0]])
+        if hi > lo:
+            local = values[cells_all[lo:hi] - start]
+            states[lo:hi] = np.where((local >= 0) & (local < palette_size), local, 0)
+    return cells_all, states, counts[:palette_size]
+
+
+def _solid_or_shell(make_chunks, volume: int, air: np.ndarray, local: list[str],
+                    width: int, height: int, length: int, hidden: dict[str, int]):
+    """Alle festen Blöcke – bei mehr als MAX_BLOCKS nur die sichtbare Hülle (Rest zählt in `hidden`)."""
+    try:
+        return _solid_cells(make_chunks(), air, len(local))
+    except TooLarge:
+        solid, values, counts = _shell_cells(make_chunks, volume, air, len(local), width, height, length)
+        shown = np.bincount(values, minlength=len(local))
+        for name, full, seen in zip(local, counts.tolist(), shown.tolist()):
+            if full > seen:
+                hidden[name] = hidden.get(name, 0) + full - seen
+        return solid, values
+
+
 def load_litematic(data: bytes) -> Structure:
     root = _read_nbt(data)
     regions = root.get("Regions")
@@ -148,6 +213,7 @@ def load_litematic(data: bytes) -> Structure:
     palette_index: dict[str, int] = {}  # Zustand → gemeinsamer Index über alle Bereiche
     all_pos: list[np.ndarray] = []
     all_states: list[np.ndarray] = []
+    hidden: dict[str, int] = {}  # innen liegende Blöcke, die nicht in der Geometrie stehen (nur bei sehr großen Bauwerken)
     total = 0
     for region in regions.values():
         pos, size = region["Position"], region["Size"]
@@ -166,7 +232,8 @@ def load_litematic(data: bytes) -> Structure:
             raise StructureError("Die Litematic-Datei ist unvollständig.")
         remap = np.array([palette_index.setdefault(s, len(palette_index)) for s in local], dtype=np.int32)
         air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
-        solid, values = _solid_cells(_iter_litematic(longs, bits, volume), air, len(local))
+        solid, values = _solid_or_shell(lambda: _iter_litematic(longs, bits, volume), volume, air, local,
+                                        width, height, length, hidden)
         total += solid.shape[0]
         if total > MAX_BLOCKS:
             raise TooLarge(f"Das Bauwerk hat mehr als {MAX_BLOCKS:,} Blöcke.".replace(",", "."))
@@ -178,8 +245,11 @@ def load_litematic(data: bytes) -> Structure:
         all_states.append(remap[values])
 
     meta = root.get("Metadata") or {}
-    return _finish(list(palette_index), all_pos, all_states, int(root.get("MinecraftDataVersion", 0)),
-                   str(meta.get("Name", "")), str(meta.get("Author", "")), "litematic")
+    built = _finish(list(palette_index), all_pos, all_states, int(root.get("MinecraftDataVersion", 0)),
+                    str(meta.get("Name", "")), str(meta.get("Author", "")), "litematic")
+    if hidden:
+        built.meta["hidden_blocks"] = hidden
+    return built
 
 
 # ── Sponge (.schem / neuere .schematic) ────────────────────────────────────
@@ -234,15 +304,20 @@ def load_sponge(data: bytes) -> Structure:
         local[int(idx)] = (name if ":" in name else f"minecraft:{name}") + (f"[{props}" if props else "")
     raw_bytes = np.asarray(raw, dtype=np.int8).view(np.uint8).tobytes()
     air = np.array([s.split("[")[0] in AIR for s in local] + [True], dtype=bool)
-    solid, values = _solid_cells(_iter_varints(raw_bytes, volume), air, size)
+    hidden: dict[str, int] = {}
+    solid, values = _solid_or_shell(lambda: _iter_varints(raw_bytes, volume), volume, air, local,
+                                    width, height, length, hidden)
     # Sponge: index = (y * length + z) * width + x
     x = solid % width
     z = (solid // width) % length
     y = solid // (width * length)
     meta = schem.get("Metadata") or {}
-    return _finish(local, [np.stack([x, y, z], axis=1).astype(np.int32)], [values.astype(np.int32)],
-                   int(schem.get("DataVersion", 0)), str(meta.get("Name", "")), str(meta.get("Author", "")),
-                   f"sponge{version}")
+    built = _finish(local, [np.stack([x, y, z], axis=1).astype(np.int32)], [values.astype(np.int32)],
+                    int(schem.get("DataVersion", 0)), str(meta.get("Name", "")), str(meta.get("Author", "")),
+                    f"sponge{version}")
+    if hidden:
+        built.meta["hidden_blocks"] = hidden
+    return built
 
 
 def _finish(palette, all_pos, all_states, data_version, name, author, fmt) -> Structure:

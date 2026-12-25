@@ -100,6 +100,28 @@ def test_legacy_schematic_unsupported():
         structure.load(buf.getvalue(), "alt.schematic")
 
 
+def _cube(n: int, hollow_core: str = "minecraft:stone") -> dict:
+    return {(x, y, z): "minecraft:stone" for x in range(n) for y in range(n) for z in range(n)}
+
+
+@pytest.mark.parametrize("fmt", ["schem", "litematic"])
+def test_huge_build_falls_back_to_visible_shell(monkeypatch, fmt):
+    """Mehr Blöcke als MAX_BLOCKS: nur die sichtbare Hülle kommt in die Ansicht, die Materialliste zählt alle."""
+    from app.minecraft import info
+
+    cube = structure.load(sponge(6, 6, 6, _cube(6)), "w.schem")
+    data = sponge(6, 6, 6, _cube(6)) if fmt == "schem" else litematic_writer.to_litematic(cube, "w")
+    monkeypatch.setattr(structure, "MAX_BLOCKS", 150)  # Würfel: 216 Blöcke, Hülle: 216 − 64 = 152 → zu viel
+    with pytest.raises(structure.TooLarge):
+        structure.load(data, f"w.{fmt}")
+    monkeypatch.setattr(structure, "MAX_BLOCKS", 160)
+    s = structure.load(data, f"w.{fmt}")
+    assert s.block_count == 216 - 4 * 4 * 4
+    assert sum(s.meta["hidden_blocks"].values()) == 64
+    assert info.describe(s)["blocks"] == 216
+    assert info.describe(s)["materials"][0]["count"] == 216
+
+
 def test_volume_limit(monkeypatch):
     monkeypatch.setattr(structure, "MAX_VOLUME", 10)
     with pytest.raises(structure.TooLarge):
