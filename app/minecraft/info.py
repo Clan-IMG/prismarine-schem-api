@@ -122,6 +122,10 @@ def describe(structure: Structure) -> dict:
         if blocks:
             for item, n in items_for_state(state):
                 totals[item] += n * blocks
+    hidden = structure.meta.get("hidden_blocks") or {}
+    for state, blocks in hidden.items():  # innen liegende Blöcke sehr großer Bauwerke (nicht in der Ansicht)
+        for item, n in items_for_state(state):
+            totals[item] += n * blocks
     ordered = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))
     names = _german_names()
     materials = [
@@ -134,7 +138,7 @@ def describe(structure: Structure) -> dict:
         "sourceFormat": structure.source_format,
         "dataVersion": structure.data_version,
         "size": {"x": width, "y": height, "z": length},
-        "blocks": structure.block_count,
+        "blocks": structure.block_count + sum(hidden.values()),
         "materialCount": len(totals),
         "materials": materials,
     }
